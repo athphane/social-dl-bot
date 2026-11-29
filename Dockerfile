@@ -1,10 +1,13 @@
+# syntax=docker/dockerfile:1
+
 FROM python:3.15-slim AS builder
 
 # Allow source builds when dependency wheels are unavailable; keep build tools out of runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY requirements.txt .
-RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+RUN --mount=type=bind,source=requirements.txt,target=/tmp/requirements.txt \
+    --mount=type=cache,target=/root/.cache/pip \
+    pip wheel --wheel-dir /wheels -r /tmp/requirements.txt
 
 FROM python:3.15-slim
 
@@ -19,18 +22,17 @@ RUN apt-get update && \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python deps
-COPY requirements.txt .
-COPY --from=builder /wheels /wheels
-RUN pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt \
-    && rm -rf /wheels
+# Mount the wheels for installation so the wheel files stay out of the final image layers.
+RUN --mount=type=bind,source=requirements.txt,target=/app/requirements.txt \
+    --mount=type=bind,from=builder,source=/wheels,target=/wheels \
+    pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt
 
 # YouTube challenge solving needs a JS runtime in addition to yt-dlp-ejs.
-COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+COPY --link --from=denoland/deno:bin /deno /usr/local/bin/deno
 RUN deno --version
 
-# Copy bot code
-COPY bot/ bot/
+# Keep the entry point cached when bot modules change.
 COPY main.py .
+COPY bot/ bot/
 
 CMD ["python", "main.py"]
