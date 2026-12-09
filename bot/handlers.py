@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
+from weakref import WeakValueDictionary
 
 from pyrogram import Client, filters
 from pyrogram.enums import ChatType, ParseMode
@@ -17,6 +19,7 @@ from pyrogram.errors import BadRequest
 from pyrogram.handlers import MessageHandler
 from pyrogram.types import InputMediaPhoto, Message
 
+from bot import media_cache
 from bot.access import (
     add_user,
     is_user_allowed,
@@ -311,7 +314,61 @@ def register_handlers(app: Client, socks5_proxy=None):
     LOGGER.info("Owner ID: %s | Allowed Group: %s", OWNER_ID, ALLOWED_GROUP)
 
 
-async def process_and_upload(message: Message, url: str, socks5_proxy=None):
+_url_locks = WeakValueDictionary()
+
+
+async def process_and_upload(message, url, socks5_proxy=None):
+    client = getattr(message, "_client", None)
+    path = None
+    if isinstance(getattr(client, "workdir", None), (str, os.PathLike)):
+        path = media_cache.cache_path(client)
+    lock = _url_locks.setdefault((path, url), asyncio.Lock())
+    async with lock:
+        await _process_and_upload(message, url, socks5_proxy, path)
+
+
+async def replay(message, entry):
+    for index, batch in enumerate(entry["batches"]):
+        caption = entry["caption"] if index == 0 else ""
+        try:
+            await send_cached_batch(message, batch, caption)
+        except BadRequest:
+            # MTProto file references can expire. Refresh from the original reply.
+            try:
+                originals = await message._client.get_messages(
+                    entry["chat"], entry["messages"][index], replies=0,
+                )
+                refreshed = [media_reference(sent) for sent in originals]
+                if len(refreshed) != len(batch):
+                    raise ValueError("Incomplete original delivery")
+                await send_cached_batch(message, refreshed, caption)
+            except (BadRequest, ValueError):
+                if index == 0:
+                    return False
+                raise
+    return True
+
+
+def media_reference(sent):
+    for kind in ("video", "photo", "document"):
+        attachment = getattr(sent, kind, None)
+        if attachment:
+            return kind, attachment.file_id
+    raise ValueError("Missing media on sent message")
+
+
+async def send_cached_batch(message, batch, caption):
+    if len(batch) == 1:
+        kind, file_id = batch[0]
+        await getattr(message, f"reply_{kind}")(file_id, caption=caption, parse_mode=ParseMode.DISABLED)
+    else:
+        await message.reply_media_group([
+            InputMediaPhoto(item[1], caption=caption if i == 0 else "", parse_mode=ParseMode.DISABLED)
+            for i, item in enumerate(batch)
+        ])
+
+
+async def _process_and_upload(message: Message, url: str, socks5_proxy, path):
     """
     Download a video and upload it to the chat.
     Shows a status message so the group knows what's happening.
@@ -319,6 +376,14 @@ async def process_and_upload(message: Message, url: str, socks5_proxy=None):
     platform, _ = detect_platform(url)
     if not platform:
         return
+
+    if path:
+        try:
+            entry = media_cache.lookup(path, url)
+            if entry and await replay(message, entry):
+                return
+        except sqlite3.Error:
+            LOGGER.info("Cached media unavailable", exc_info=True)
 
     # Status message
     status_msg = await message.reply_text(
@@ -361,20 +426,32 @@ async def process_and_upload(message: Message, url: str, socks5_proxy=None):
         caption = f"{result['title']}\n{result['download_url']}"[:1024]
 
         if media_type == "photos":
-            await send_photos(message, result["file_paths"], caption)
+            batches = await send_photos(message, result["file_paths"], caption)
         elif media_type == "photo":
-            await send_photo(message, file_path, caption)
+            batches = [[await send_photo(message, file_path, caption)]]
         else:
             try:
-                await message.reply_video(
+                sent = await message.reply_video(
                     file_path, caption=caption, supports_streaming=True,
                     parse_mode=ParseMode.DISABLED,
                 )
+                batches = [[sent]]
             except Exception:
                 if not result.get("fallback_image_path"):
                     raise
                 LOGGER.info("Rendered video upload failed; sending photo", exc_info=True)
-                await send_photo(message, result["fallback_image_path"], caption)
+                batches = [[await send_photo(message, result["fallback_image_path"], caption)]]
+
+        if path:
+            try:
+                media_cache.remember(path, url, {
+                    "caption": caption,
+                    "chat": message.chat.id,
+                    "messages": [[sent.id for sent in batch] for batch in batches],
+                    "batches": [[media_reference(sent) for sent in batch] for batch in batches],
+                })
+            except (sqlite3.Error, ValueError):
+                LOGGER.warning("Could not cache sent media", exc_info=True)
 
         # Delete status
         await status_msg.delete()
@@ -396,31 +473,33 @@ async def process_and_upload(message: Message, url: str, socks5_proxy=None):
 
 async def send_photos(message, file_paths, caption):
     """Send ordered albums of up to ten photos, with one caption per post."""
+    batches = []
     for start in range(0, len(file_paths), 10):
         batch = file_paths[start:start + 10]
         batch_caption = caption if start == 0 else ""
         if len(batch) == 1:
-            await send_photo(message, batch[0], batch_caption)
+            batches.append([await send_photo(message, batch[0], batch_caption)])
             continue
         try:
-            await message.reply_media_group([
+            batches.append(await message.reply_media_group([
                 InputMediaPhoto(path, caption=batch_caption if index == 0 else "",
                                 parse_mode=ParseMode.DISABLED)
                 for index, path in enumerate(batch)
-            ])
+            ]))
         except BadRequest:
             # Preserve the existing document fallback for rejected images.
             for index, path in enumerate(batch):
-                await send_photo(message, path, batch_caption if index == 0 else "")
+                batches.append([await send_photo(message, path, batch_caption if index == 0 else "")])
+    return batches
 
 
 async def send_photo(message, file_path, caption):
     """Send as a photo, or as the original image file if Telegram rejects it."""
     try:
-        await message.reply_photo(
+        return await message.reply_photo(
             file_path, caption=caption, parse_mode=ParseMode.DISABLED,
         )
     except BadRequest:
-        await message.reply_document(
+        return await message.reply_document(
             file_path, caption=caption, parse_mode=ParseMode.DISABLED,
         )
