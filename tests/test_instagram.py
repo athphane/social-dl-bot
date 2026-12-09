@@ -7,12 +7,23 @@ import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from pyrogram.errors import BadRequest
+from yt_dlp.extractor.instagram import InstagramIE
+from yt_dlp.utils import ExtractorError
 
 from bot.downloader import download_video
 from bot.handlers import process_and_upload, send_photo, send_photos
-from bot.instagram import download_instagram_photo, photo_post_details, photo_details, render_photo, run_process, _fetch_photo
-from pyrogram.errors import BadRequest
+from bot.instagram import (
+    _download_photo,
+    _fetch_photo,
+    download_instagram_photo,
+    photo_details,
+    photo_post_details,
+    render_photo,
+    run_process,
+)
 
 
 def photo_media():
@@ -67,17 +78,24 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual((details['start'], details['duration']), (0, 15))
 
     def test_fetch_photo_survives_audio_failure_and_uses_proxy(self):
-        from unittest.mock import MagicMock
         client = MagicMock()
-        response = client.urlopen.return_value.__enter__.return_value
-        response.read.return_value = json.dumps({'data': {
-            'xdt_api__v1__media__shortcode__web_info': {'items': [photo_media()]},
-        }}).encode()
+
+        def extract(extractor, url):
+            extractor._extract_product([photo_media()], video_id='ABC', get_comments=False)
+            raise ExtractorError('There is no video in this post', expected=True)
+
+        def download(client, url, path):
+            if url.endswith('.m4a'):
+                raise OSError('audio unavailable')
+            Path(path).write_bytes(b'\xff\xd8\xff')
+
         with tempfile.TemporaryDirectory() as directory, patch('bot.instagram.YoutubeDL') as ydl, \
-                patch('bot.instagram._download_asset', side_effect=[None, OSError('audio unavailable')]):
+                patch.object(InstagramIE, 'extract', autospec=True, side_effect=extract), \
+                patch('bot.instagram._download_asset', side_effect=download) as asset:
             ydl.return_value.__enter__.return_value = client
-            details = _fetch_photo('https://www.instagram.com/reel/ABC/', directory, 'socks5://localhost:1080', 'agent')
-            self.assertIn('image_path', details)
+            details = _fetch_photo('https://www.instagram.com/p/ABC/', directory, 'socks5://localhost:1080', 'agent')
+            self.assertEqual(details['image_path'], os.path.join(directory, 'instagram-photo.jpg'))
+            self.assertEqual(asset.call_args_list[0].args, (client, details['image_url'], details['image_path']))
             self.assertNotIn('audio_path', details)
             self.assertEqual(ydl.call_args.args[0]['proxy'], 'socks5://localhost:1080')
 
@@ -230,6 +248,26 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
 class RenderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_webp_download_is_prepared_as_jpeg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, 'source.webp')
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=16x16',
+                            '-frames:v', '1', str(source)], check=True)
+            target = Path(directory, 'instagram-photo.jpg')
+
+            def download(client, url, path):
+                shutil.copyfile(source, path)
+
+            with patch('bot.instagram._download_asset', side_effect=download):
+                image_path = _download_photo(None, 'https://example.com/photo.jpg', str(target))
+            self.assertTrue(image_path.endswith('.webp'))
+
+            with patch('bot.instagram._fetch_photo', return_value={'image_path': image_path, 'title': 'Photo'}):
+                result = await download_instagram_photo('url', directory, None, 'agent')
+            self.assertEqual(result['media_type'], 'photo')
+            self.assertEqual(result['file_path'], str(target))
+            self.assertTrue(target.read_bytes().startswith(b'\xff\xd8\xff'))
+
     async def test_real_render_has_h264_aac_and_clip_duration(self):
         with tempfile.TemporaryDirectory() as directory:
             image = str(Path(directory, 'photo.ppm'))

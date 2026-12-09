@@ -5,18 +5,29 @@ import json
 import logging
 import math
 import os
-import re
 import time
-from urllib.parse import urlencode
 
 from yt_dlp import YoutubeDL
+from yt_dlp.extractor.instagram import InstagramIE
 from yt_dlp.networking import Request
+from yt_dlp.utils import ExtractorError
 
 from bot.limits import MAX_VIDEO_SIZE
 
 LOGGER = logging.getLogger(__name__)
 # Bound individual still-image/audio downloads independently of video uploads.
 MAX_ASSET_SIZE = 50 * 1024 * 1024
+
+
+class _InstagramPhotoIE(InstagramIE):
+    """Capture photo metadata before yt-dlp filters out still images."""
+
+    photo_metadata = None
+
+    def _extract_product(self, product_info, *args, **kwargs):
+        media = product_info[0] if isinstance(product_info, list) else product_info
+        self.photo_metadata = photo_post_details(media)
+        return super()._extract_product(product_info, *args, **kwargs)
 
 
 async def run_process(*args, timeout=300):
@@ -120,44 +131,63 @@ def _download_asset(client, url, path):
         raise ValueError('Empty Instagram asset')
 
 
+def _download_photo(client, url, path):
+    _download_asset(client, url, path)
+    with open(path, 'rb') as photo:
+        header = photo.read(12)
+    if header.startswith(b'RIFF') and header[8:] == b'WEBP':
+        webp_path = os.path.splitext(path)[0] + '.webp'
+        os.replace(path, webp_path)
+        return webp_path
+    return path
+
+
+async def _prepare_photo(path):
+    """Convert WebP assets to JPEG for Telegram photo uploads."""
+    if not path.endswith('.webp'):
+        return path
+    output = os.path.splitext(path)[0] + '.jpg'
+    try:
+        code, _, _ = await run_process(
+            'ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', path,
+            '-frames:v', '1', '-q:v', '2', '-update', '1', output, timeout=30,
+        )
+        if not code and os.path.isfile(output) and os.path.getsize(output):
+            return output
+        LOGGER.info('WebP conversion failed; using original photo')
+    except (OSError, asyncio.TimeoutError):
+        LOGGER.info('WebP conversion failed; using original photo', exc_info=True)
+    return path
+
+
 def _fetch_photo(url, temp_dir, proxy, user_agent):
-    match = re.search(r'instagram\.com/(?:p|reels?|tv)/([\w-]+)', url)
-    if not match:
+    if not InstagramIE.suitable(url):
         return None
-    shortcode = match.group(1)
     headers = {'User-Agent': user_agent, 'Referer': url, 'X-IG-App-ID': '936619743392459'}
-    with YoutubeDL({'quiet': True, 'proxy': proxy or '', 'socket_timeout': 20,
-                    'http_headers': headers}) as client:
-        # The web-info query retains photo music metadata. Keep the legacy query
-        # as a fallback for posts served through the older response shape.
-        details = None
-        for doc_id in ('27128499623469141', '8845758582119845'):
-            query = urlencode({'doc_id': doc_id, 'variables': json.dumps({
-                'shortcode': shortcode,
-                '__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider': False,
-            })})
-            try:
-                with client.urlopen(Request('https://www.instagram.com/graphql/query/?' + query)) as response:
-                    data = json.loads(response.read(8 * 1024 * 1024))['data']
-                items = (data.get('xdt_api__v1__media__shortcode__web_info') or {}).get('items') or []
-                media = items[0] if items else data.get('xdt_shortcode_media') or {}
-                details = photo_post_details(media)
-                if details:
-                    break
-            except Exception:
-                LOGGER.debug('Instagram photo metadata query failed', exc_info=True)
+    with YoutubeDL({
+        'quiet': True,
+        'no_warnings': True,
+        'ignore_no_formats_error': True,
+        'proxy': proxy or '',
+        'socket_timeout': 20,
+        'http_headers': headers,
+    }) as client:
+        extractor = _InstagramPhotoIE(client)
+        try:
+            extractor.extract(url)
+        except ExtractorError:
+            LOGGER.debug('Instagram photo metadata extraction failed', exc_info=True)
+        details = extractor.photo_metadata
         if not details:
             return None
         if details.get('photos'):
             details['image_paths'] = []
             for index, photo in enumerate(details['photos']):
                 path = os.path.join(temp_dir, f'instagram-photo-{index + 1}.jpg')
-                _download_asset(client, photo['image_url'], path)
-                details['image_paths'].append(path)
+                details['image_paths'].append(_download_photo(client, photo['image_url'], path))
             return details
         image_path = os.path.join(temp_dir, 'instagram-photo.jpg')
-        _download_asset(client, details['image_url'], image_path)
-        details['image_path'] = image_path
+        details['image_path'] = _download_photo(client, details['image_url'], image_path)
         if details['audio_url']:
             try:
                 audio_path = os.path.join(temp_dir, 'instagram-audio.m4a')
@@ -202,14 +232,16 @@ async def download_instagram_photo(url, temp_dir, proxy, user_agent):
     if not details:
         return None
     if details.get('image_paths'):
+        image_paths = [await _prepare_photo(path) for path in details['image_paths']]
         return {
-            'success': True, 'file_path': details['image_paths'][0],
-            'file_paths': details['image_paths'], 'media_type': 'photos',
+            'success': True, 'file_path': image_paths[0],
+            'file_paths': image_paths, 'media_type': 'photos',
             'title': details['title'], 'platform': 'Instagram',
             'download_url': url, 'temp_dir': temp_dir,
         }
+    image_path = await _prepare_photo(details['image_path'])
     result = {
-        'success': True, 'file_path': details['image_path'], 'media_type': 'photo',
+        'success': True, 'file_path': image_path, 'media_type': 'photo',
         'title': details['title'], 'platform': 'Instagram',
         'download_url': url, 'temp_dir': temp_dir,
     }
@@ -220,7 +252,7 @@ async def download_instagram_photo(url, temp_dir, proxy, user_agent):
                                details['start'], details['duration'])
             if os.path.getsize(output) > MAX_VIDEO_SIZE:
                 raise ValueError('Rendered video exceeds upload limit')
-            result.update(file_path=output, media_type='video', fallback_image_path=details['image_path'])
+            result.update(file_path=output, media_type='video', fallback_image_path=image_path)
         except Exception:
             LOGGER.info('Instagram photo rendering failed; using photo', exc_info=True)
     return result
