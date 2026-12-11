@@ -14,7 +14,7 @@ from yt_dlp.extractor.instagram import InstagramIE
 from yt_dlp.utils import ExtractorError
 
 from bot.downloader import download_video
-from bot.handlers import process_and_upload, send_photo, send_photos
+from bot.handlers import process_and_upload, send_photo, send_album
 from bot.instagram import (
     _download_photo,
     _fetch_photo,
@@ -42,14 +42,17 @@ def photo_media():
 
 
 class MetadataTests(unittest.TestCase):
-    def test_carousel_preserves_order_and_rejects_mixed_media(self):
+    def test_carousel_preserves_order_and_rejects_missing_video_url(self):
         first = photo_media()
         second = {'__typename': 'GraphImage', 'display_url': 'https://example.com/second.jpg'}
         for media in ({'carousel_media': [first, second]},
                       {'edge_sidecar_to_children': {'edges': [{'node': first}, {'node': second}]}}):
             details = photo_post_details(media)
-            self.assertEqual([p['image_url'] for p in details['photos']],
+            self.assertEqual([p['image_url'] for p in details['items']],
                              ['https://example.com/photo.jpg', 'https://example.com/second.jpg'])
+        video = {'video_versions': [{'url': 'small', 'width': 10}, {'url': 'large', 'width': 20, 'height': 20}]}
+        details = photo_post_details({'carousel_media': [video, first]})
+        self.assertEqual(details['items'], [{'video_url': 'large'}, photo_details(first)])
         self.assertIsNone(photo_post_details({'carousel_media': [first, {'is_video': True}]}))
 
     def test_photo_music_and_clip_timing(self):
@@ -219,7 +222,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(count=count):
                 message = SimpleNamespace(reply_media_group=AsyncMock(), reply_photo=AsyncMock())
                 paths = [f'{i}.jpg' for i in range(count)]
-                await send_photos(message, paths, 'caption')
+                await send_album(message, paths, 'caption')
                 albums = [call.args[0] for call in message.reply_media_group.await_args_list]
                 self.assertEqual([len(album) for album in albums], sizes)
                 delivered = [photo.media for album in albums for photo in album]
@@ -234,7 +237,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(reply_media_group=AsyncMock(side_effect=BadRequest('dimensions')),
                                   reply_photo=AsyncMock(side_effect=BadRequest('dimensions')),
                                   reply_document=AsyncMock())
-        await send_photos(message, ['1.jpg', '2.jpg'], 'caption')
+        await send_album(message, ['1.jpg', '2.jpg'], 'caption')
         self.assertEqual([call.args[0] for call in message.reply_document.await_args_list],
                          ['1.jpg', '2.jpg'])
 

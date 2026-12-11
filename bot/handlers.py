@@ -17,7 +17,7 @@ from pyrogram import Client, filters
 from pyrogram.enums import ChatType, ParseMode
 from pyrogram.errors import BadRequest
 from pyrogram.handlers import MessageHandler
-from pyrogram.types import InputMediaPhoto, Message
+from pyrogram.types import InputMediaPhoto, InputMediaVideo, Message
 
 from bot import media_cache
 from bot.access import (
@@ -362,10 +362,15 @@ async def send_cached_batch(message, batch, caption):
         kind, file_id = batch[0]
         await getattr(message, f"reply_{kind}")(file_id, caption=caption, parse_mode=ParseMode.DISABLED)
     else:
-        await message.reply_media_group([
-            InputMediaPhoto(item[1], caption=caption if i == 0 else "", parse_mode=ParseMode.DISABLED)
-            for i, item in enumerate(batch)
-        ])
+        await message.reply_media_group(album_media(batch, caption))
+
+
+def album_media(batch, caption):
+    constructors = {"video": InputMediaVideo, "photo": InputMediaPhoto}
+    return [
+        constructors[kind](source, caption=caption if i == 0 else "", parse_mode=ParseMode.DISABLED)
+        for i, (kind, source) in enumerate(batch)
+    ]
 
 
 async def _process_and_upload(message: Message, url: str, socks5_proxy, path):
@@ -403,7 +408,7 @@ async def _process_and_upload(message: Message, url: str, socks5_proxy, path):
 
         file_path = result["file_path"]
         media_type = result.get("media_type", "video")
-        file_size = os.path.getsize(file_path)
+        file_size = max(os.path.getsize(path) for path in result.get("file_paths", [file_path]))
 
         if file_size > MAX_FILE_SIZE and result.get("fallback_image_path"):
             file_path = result["fallback_image_path"]
@@ -425,8 +430,8 @@ async def _process_and_upload(message: Message, url: str, socks5_proxy, path):
         # Build caption
         caption = f"{result['title']}\n{result['download_url']}"[:1024]
 
-        if media_type == "photos":
-            batches = await send_photos(message, result["file_paths"], caption)
+        if media_type in ("album", "photos"):
+            batches = await send_album(message, result["file_paths"], caption)
         elif media_type == "photo":
             batches = [[await send_photo(message, file_path, caption)]]
         else:
@@ -471,25 +476,27 @@ async def _process_and_upload(message: Message, url: str, socks5_proxy, path):
                 pass
 
 
-async def send_photos(message, file_paths, caption):
-    """Send ordered albums of up to ten photos, with one caption per post."""
+async def send_album(message, file_paths, caption):
+    """Send albums in source order and retain the actual Telegram batches for replay."""
     batches = []
     for start in range(0, len(file_paths), 10):
-        batch = file_paths[start:start + 10]
+        batch = [("video" if path.endswith(".mp4") else "photo", path)
+                 for path in file_paths[start:start + 10]]
         batch_caption = caption if start == 0 else ""
-        if len(batch) == 1:
-            batches.append([await send_photo(message, batch[0], batch_caption)])
-            continue
-        try:
-            batches.append(await message.reply_media_group([
-                InputMediaPhoto(path, caption=batch_caption if index == 0 else "",
-                                parse_mode=ParseMode.DISABLED)
-                for index, path in enumerate(batch)
-            ]))
-        except BadRequest:
-            # Preserve the existing document fallback for rejected images.
-            for index, path in enumerate(batch):
-                batches.append([await send_photo(message, path, batch_caption if index == 0 else "")])
+        if len(batch) > 1:
+            try:
+                batches.append(await message.reply_media_group(album_media(batch, batch_caption)))
+                continue
+            except BadRequest:
+                LOGGER.info("Album rejected; sending items individually")
+        for index, (kind, path) in enumerate(batch):
+            item_caption = batch_caption if index == 0 else ""
+            if kind == "photo":
+                sent = await send_photo(message, path, item_caption)
+            else:
+                sent = await message.reply_video(path, caption=item_caption, supports_streaming=True,
+                                                 parse_mode=ParseMode.DISABLED)
+            batches.append([sent])
     return batches
 
 

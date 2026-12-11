@@ -97,7 +97,7 @@ def photo_details(media):
 
 
 def photo_post_details(media):
-    """Accept a single photo or an entirely photographic carousel in order."""
+    """Accept a single photo or a photo or mixed carousel in order."""
     children = media.get('carousel_media')
     if children is None and media.get('edge_sidecar_to_children'):
         children = [edge.get('node') or {} for edge in
@@ -106,17 +106,30 @@ def photo_post_details(media):
         return photo_details(media)
     if not children or len(children) > 20:
         return None
-    photos = [photo_details(child) for child in children]
-    if any(photo is None for photo in photos):
-        return None
+    items = []
+    for child in children:
+        photo = photo_details(child)
+        if photo:
+            items.append(photo)
+            continue
+        versions = sorted(
+            child.get("video_versions") or [],
+            key=lambda v: _number(v.get("width")) * _number(v.get("height")),
+            reverse=True,
+        )
+        video_url = next((v["url"] for v in versions if v.get("url")), None)
+        video_url = video_url or child.get("video_url")
+        if not video_url:
+            return None
+        items.append({"video_url": video_url})
     caption = media.get('caption') or {}
     title = caption.get('text') if isinstance(caption, dict) else caption
     edges = (media.get('edge_media_to_caption') or {}).get('edges') or []
     title = title or ((edges[0].get('node') or {}).get('text') if edges else None)
-    return {'photos': photos, 'title': title or 'Instagram photos'}
+    return {'items': items, 'title': title or 'Instagram album'}
 
 
-def _download_asset(client, url, path):
+def _download_asset(client, url, path, max_size=MAX_ASSET_SIZE):
     if not isinstance(url, str) or not url.startswith('https://'):
         raise ValueError('Invalid Instagram asset URL')
     deadline = time.monotonic() + 120
@@ -124,7 +137,7 @@ def _download_asset(client, url, path):
         size = 0
         while chunk := response.read(64 * 1024):
             size += len(chunk)
-            if size > MAX_ASSET_SIZE or time.monotonic() > deadline:
+            if size > max_size or time.monotonic() > deadline:
                 raise ValueError('Instagram asset exceeds download limits')
             output.write(chunk)
     if not size:
@@ -180,11 +193,17 @@ def _fetch_photo(url, temp_dir, proxy, user_agent):
         details = extractor.photo_metadata
         if not details:
             return None
-        if details.get('photos'):
-            details['image_paths'] = []
-            for index, photo in enumerate(details['photos']):
-                path = os.path.join(temp_dir, f'instagram-photo-{index + 1}.jpg')
-                details['image_paths'].append(_download_photo(client, photo['image_url'], path))
+        if details.get('items'):
+            paths = []
+            for index, item in enumerate(details['items'], start=1):
+                base = os.path.join(temp_dir, f'instagram-{index}')
+                if 'video_url' in item:
+                    path = base + '.mp4'
+                    _download_asset(client, item['video_url'], path, MAX_VIDEO_SIZE)
+                else:
+                    path = _download_photo(client, item['image_url'], base + '.jpg')
+                paths.append(path)
+            details['file_paths'] = paths
             return details
         image_path = os.path.join(temp_dir, 'instagram-photo.jpg')
         details['image_path'] = _download_photo(client, details['image_url'], image_path)
@@ -231,11 +250,11 @@ async def download_instagram_photo(url, temp_dir, proxy, user_agent):
         raise
     if not details:
         return None
-    if details.get('image_paths'):
-        image_paths = [await _prepare_photo(path) for path in details['image_paths']]
+    if details.get('file_paths'):
+        paths = [await _prepare_photo(path) for path in details['file_paths']]
         return {
-            'success': True, 'file_path': image_paths[0],
-            'file_paths': image_paths, 'media_type': 'photos',
+            'success': True, 'file_path': paths[0],
+            'file_paths': paths, 'media_type': 'album',
             'title': details['title'], 'platform': 'Instagram',
             'download_url': url, 'temp_dir': temp_dir,
         }

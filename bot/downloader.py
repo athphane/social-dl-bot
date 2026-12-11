@@ -159,7 +159,14 @@ async def download_video(url, socks5_proxy=None):
 
     temp_dir = tempfile.mkdtemp(prefix="socialdl_")
 
+    # Some Instagram extractors omit photos and report a successful video-only playlist.
+    inspect_post = platform == "Instagram" and "/p/" in download_url
     try:
+        if inspect_post:
+            post = await download_instagram_photo(download_url, temp_dir, socks5_proxy, USER_AGENT)
+            if post:
+                return post
+
         args = [
             "yt-dlp",
             "--user-agent", USER_AGENT,
@@ -225,7 +232,7 @@ async def download_video(url, socks5_proxy=None):
         raise
     except Exception as e:
         error = "Download timed out (300s limit)." if isinstance(e, asyncio.TimeoutError) else str(e)[:500]
-        if platform == "Instagram":
+        if platform == "Instagram" and not inspect_post:
             try:
                 photo = await download_instagram_photo(download_url, temp_dir, socks5_proxy, USER_AGENT)
                 if photo:
